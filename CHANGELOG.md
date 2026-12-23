@@ -4,6 +4,11 @@ This document tracks the changes and improvements made in the LinuxTrack X-IR fo
 
 > **Note**: **3.x** development is on `main`. **1.0.x** maintenance and the pre-2.0 AppImage line remain on `legacy/1.0.x`.
 
+## [Unreleased]
+
+### Fixed
+- **Wine / FreeTrack (FT_Tester)**: FT_Tester and FreeTrack games now show live tracking data. The MinGW `FreeTrackClient.dll` previously used dead stubs for every `linuxtrack_*` call (MinGW cannot `dlopen` `liblinuxtrack.so`), so all fields stayed at zero even while tracking ran. The MinGW build now speaks the master's protocol directly over the loopback TCP mirror (`127.0.0.1:42371`): it registers as a slave (`CMD_NEW_SOCKET` with the profile title) and caches broadcast poses (`CMD_POSE`) on a background thread with automatic reconnect.
+
 ## [3.0.1] - 2026-11-17
 
 ### Changed

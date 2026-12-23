@@ -10,7 +10,7 @@ if(WINE_PLUGIN)
             ../../linuxtrack.c
             ../client/linuxtrack_path_shim.c
         LIBS
-            -ldxguid -ldinput -ldinput8 -lshell32 -lcomctl32
+            -ldxguid -ldinput -ldinput8 -lshell32 -lcomctl32 -lws2_32
     )
 
     install(FILES

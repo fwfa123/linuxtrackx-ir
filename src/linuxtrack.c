@@ -82,6 +82,289 @@ static ltr_wait_t ltr_wait_fun = NULL;
 
 static void *lib_handle = NULL;
 
+#ifdef __MINGW32__
+/*
+ * MinGW (native Winsock) pose transport for wine bridge PE builds.
+ *
+ * MinGW DLLs cannot dlopen liblinuxtrack.so, so the classic dlsym-based
+ * client path is unavailable. Instead of stubbing every call to zeros (the
+ * old behavior that left FT_Tester showing all-zero values), speak the
+ * master's ltr_srv_comm protocol directly over the loopback TCP mirror of
+ * /tmp/ltr_m_sock (127.0.0.1:LTR_MASTER_TCP_PORT). Winsock AF_INET works
+ * from MinGW under Wine where AF_UNIX often does not.
+ *
+ * Protocol: connect, send message_t{cmd=CMD_NEW_SOCKET, str=profile};
+ * the master then broadcasts message_t{cmd=CMD_POSE, pose=full_pose}.
+ */
+#include <winsock2.h>
+#include <windows.h>
+#include <process.h>
+#include "ltr_srv_comm.h"
+
+static void linuxtrack_log(const char *format, ...); /* defined below */
+
+static SOCKET mingw_master_sock = INVALID_SOCKET;
+static CRITICAL_SECTION mingw_pose_cs;
+static BOOL mingw_cs_ready = FALSE;
+static linuxtrack_full_pose_t mingw_cached_pose;
+static volatile LONG mingw_connected_flag = 0;
+static volatile LONG mingw_rx_running = 0;
+static volatile LONG mingw_wsa_ready = 0;
+static char mingw_profile[500] = "FreeTrackClient";
+
+static int mingw_send_message(const message_t *msg);
+
+/* Register this client as a slave so the master starts broadcasting poses. */
+static int mingw_register_with_master(void)
+{
+  message_t msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.cmd = CMD_NEW_SOCKET;
+  strncpy(msg.str, mingw_profile, sizeof(msg.str) - 1);
+  return mingw_send_message(&msg);
+}
+
+static void mingw_pose_lock(void)
+{
+  if(!mingw_cs_ready){
+    InitializeCriticalSection(&mingw_pose_cs);
+    mingw_cs_ready = TRUE;
+  }
+  EnterCriticalSection(&mingw_pose_cs);
+}
+
+static void mingw_pose_unlock(void)
+{
+  if(mingw_cs_ready){
+    LeaveCriticalSection(&mingw_pose_cs);
+  }
+}
+
+static void mingw_store_pose(const linuxtrack_full_pose_t *full)
+{
+  mingw_pose_lock();
+  mingw_cached_pose = *full;
+  mingw_pose_unlock();
+}
+
+static void mingw_clear_pose(void)
+{
+  mingw_pose_lock();
+  memset(&mingw_cached_pose, 0, sizeof(mingw_cached_pose));
+  mingw_pose_unlock();
+}
+
+static int mingw_send_message(const message_t *msg)
+{
+  SOCKET s = mingw_master_sock;
+  if(s == INVALID_SOCKET){
+    return -1;
+  }
+  if(send(s, (const char *)msg, sizeof(message_t), 0) <= 0){
+    return -1;
+  }
+  return 0;
+}
+
+/* Connect/receive loop with reconnect: runs until mingw_rx_running is cleared. */
+static void __cdecl mingw_rx_thread(void *arg)
+{
+  (void)arg;
+  char acc[sizeof(message_t)];
+  while(mingw_rx_running){
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if(s == INVALID_SOCKET){
+      Sleep(500);
+      continue;
+    }
+    {
+      struct sockaddr_in addr;
+      memset(&addr, 0, sizeof(addr));
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons((unsigned short)LTR_MASTER_TCP_PORT);
+      addr.sin_addr.s_addr = htonl(0x7F000001); /* 127.0.0.1 */
+      if(connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0){
+        closesocket(s);
+        InterlockedExchange(&mingw_connected_flag, 0);
+        Sleep(500);
+        continue;
+      }
+    }
+    mingw_master_sock = s;
+    InterlockedExchange(&mingw_connected_flag, 1);
+    linuxtrack_log("MinGW transport: connected to master TCP loopback port %d.\n", (int)LTR_MASTER_TCP_PORT);
+    if(mingw_register_with_master() != 0){
+      linuxtrack_log("MinGW transport: slave registration failed.\n");
+    }
+
+    size_t got = 0;
+    while(mingw_rx_running){
+      int n = recv(s, acc + got, (int)(sizeof(message_t) - got), 0);
+      if(n <= 0){
+        break;
+      }
+      got += (size_t)n;
+      while(got >= sizeof(message_t) && mingw_rx_running){
+        message_t msg;
+        memcpy(&msg, acc, sizeof(msg));
+        got = 0; /* recv is capped at sizeof(message_t), so frames never straddle */
+        if(msg.cmd == CMD_POSE){
+          mingw_store_pose(&msg.pose);
+        }
+      }
+    }
+
+    closesocket(s);
+    if(mingw_master_sock == s){
+      mingw_master_sock = INVALID_SOCKET;
+    }
+    InterlockedExchange(&mingw_connected_flag, 0);
+    linuxtrack_log("MinGW transport: master connection lost, retrying...\n");
+    Sleep(500);
+  }
+  linuxtrack_log("MinGW transport: receive thread stopped.\n");
+}
+
+static linuxtrack_state_type mingw_ltr_init(const char *cust_section)
+{
+  if(cust_section != NULL && cust_section[0] != '\0'){
+    strncpy(mingw_profile, cust_section, sizeof(mingw_profile) - 1);
+    mingw_profile[sizeof(mingw_profile) - 1] = '\0';
+  }
+  if(!mingw_wsa_ready){
+    WSADATA wsa;
+    if(WSAStartup(MAKEWORD(2, 2), &wsa) != 0){
+      linuxtrack_log("MinGW transport: WSAStartup failed (%d).\n", (int)WSAGetLastError());
+      return err_NOT_FOUND;
+    }
+    InterlockedExchange(&mingw_wsa_ready, 1);
+  }
+  mingw_clear_pose();
+  if(InterlockedIncrement(&mingw_rx_running) == 1){
+    if(_beginthread(mingw_rx_thread, 65536, NULL) == -1){
+      InterlockedExchange(&mingw_rx_running, 0);
+      linuxtrack_log("MinGW transport: could not start receive thread.\n");
+      return err_NOT_FOUND;
+    }
+  }
+  return LINUXTRACK_OK;
+}
+
+static linuxtrack_state_type mingw_ltr_shutdown(void)
+{
+  if(InterlockedExchange(&mingw_rx_running, 0) != 0){
+    SOCKET s = mingw_master_sock;
+    if(s != INVALID_SOCKET){
+      /* Unblock the recv() in the RX thread. */
+      shutdown(s, SD_BOTH);
+      closesocket(s);
+      mingw_master_sock = INVALID_SOCKET;
+    }
+    Sleep(300);
+  }
+  mingw_clear_pose();
+  InterlockedExchange(&mingw_connected_flag, 0);
+  if(InterlockedExchange(&mingw_wsa_ready, 0)){
+    WSACleanup();
+  }
+  return STOPPED;
+}
+
+static linuxtrack_state_type mingw_ltr_suspend(void)
+{
+  message_t msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.cmd = CMD_PAUSE;
+  return (mingw_send_message(&msg) == 0) ? RUNNING : err_NOT_INITIALIZED;
+}
+
+static linuxtrack_state_type mingw_ltr_wakeup(void)
+{
+  message_t msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.cmd = CMD_WAKEUP;
+  return (mingw_send_message(&msg) == 0) ? RUNNING : err_NOT_INITIALIZED;
+}
+
+static linuxtrack_state_type mingw_ltr_recenter(void)
+{
+  message_t msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.cmd = CMD_RECENTER;
+  return (mingw_send_message(&msg) == 0) ? RUNNING : err_NOT_INITIALIZED;
+}
+
+static linuxtrack_state_type mingw_ltr_get_pose(float *heading,
+                                                float *pitch,
+                                                float *roll,
+                                                float *tx,
+                                                float *ty,
+                                                float *tz,
+                                                uint32_t *counter)
+{
+  linuxtrack_pose_t p;
+  mingw_pose_lock();
+  p = mingw_cached_pose.pose;
+  mingw_pose_unlock();
+  if(heading != NULL){ *heading = p.yaw; }
+  if(pitch != NULL){ *pitch = p.pitch; }
+  if(roll != NULL){ *roll = p.roll; }
+  if(tx != NULL){ *tx = p.tx; }
+  if(ty != NULL){ *ty = p.ty; }
+  if(tz != NULL){ *tz = p.tz; }
+  if(counter != NULL){ *counter = p.counter; }
+  return LINUXTRACK_OK;
+}
+
+static linuxtrack_state_type mingw_ltr_get_pose_full(linuxtrack_pose_t *pose,
+                                                     float blobs[],
+                                                     int num_blobs,
+                                                     int *blobs_read)
+{
+  linuxtrack_full_pose_t full;
+  mingw_pose_lock();
+  full = mingw_cached_pose;
+  mingw_pose_unlock();
+  if(pose != NULL){
+    *pose = full.pose;
+  }
+  {
+    int have = (int)full.blobs;
+    int copy = (num_blobs > 0 && have < num_blobs) ? have : num_blobs;
+    if(blobs != NULL && copy > 0){
+      int n = copy * BLOB_ELEMENTS;
+      int limit = (int)(sizeof(full.blob_list) / sizeof(full.blob_list[0]));
+      if(n > limit){ n = limit; }
+      memcpy(blobs, full.blob_list, (size_t)n * sizeof(float));
+    }
+    if(blobs_read != NULL){
+      *blobs_read = (blobs != NULL && num_blobs > 0) ? copy : have;
+    }
+  }
+  return LINUXTRACK_OK;
+}
+
+static linuxtrack_state_type mingw_ltr_get_tracking_state(void)
+{
+  mingw_pose_lock();
+  uint8_t status = mingw_cached_pose.pose.status;
+  mingw_pose_unlock();
+  return (linuxtrack_state_type)status;
+}
+
+static void mingw_wire_function_table(void)
+{
+  ltr_init_fun = mingw_ltr_init;
+  ltr_shutdown_fun = mingw_ltr_shutdown;
+  ltr_suspend_fun = mingw_ltr_suspend;
+  ltr_wakeup_fun = mingw_ltr_wakeup;
+  ltr_recenter_fun = mingw_ltr_recenter;
+  ltr_get_pose_fun = mingw_ltr_get_pose;
+  ltr_get_pose_full_fun = mingw_ltr_get_pose_full;
+  ltr_get_tracking_state_fun = mingw_ltr_get_tracking_state;
+}
+#endif /* __MINGW32__ */
+
 struct func_defs_t{
   char *name;
   void *ref;
@@ -945,9 +1228,11 @@ static linuxtrack_state_type linuxtrack_load_library()
   fprintf(stderr, "DEBUG: All functions loaded successfully\n");
   return LINUXTRACK_OK;
 #else
-  // For MinGW builds, dynamic loading is not supported
-  // The wine_bridge should be designed to work without the full linuxtrack library
-  linuxtrack_log("Dynamic library loading not supported on MinGW, using stubs.\n");
+  /* MinGW PE builds cannot dlopen liblinuxtrack.so; wire the native
+   * Winsock loopback transport instead of returning dead stubs, so FT
+   * clients (FT_Tester / FreeTrack games) actually receive pose data. */
+  mingw_wire_function_table();
+  linuxtrack_log("MinGW build: using loopback TCP transport to master (127.0.0.1:%d).\n", (int)LTR_MASTER_TCP_PORT);
   return LINUXTRACK_OK;
 #endif
 }

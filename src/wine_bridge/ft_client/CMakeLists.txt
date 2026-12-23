@@ -7,6 +7,7 @@ if(WINE_PLUGIN)
             FreeTrackClient_main.c
             ../../linuxtrack.c
             ../client/linuxtrack_path_shim.c
+        LIBS -lws2_32
     )
 
     install(FILES
